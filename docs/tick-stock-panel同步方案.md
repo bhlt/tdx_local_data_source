@@ -1,4 +1,4 @@
-﻿# 通达信 → tick-stock-panel 数据同步方案
+# 通达信 → tick-stock-panel 数据同步方案
 
 > 目标：用本机通达信金融终端的 TQ 接口，为 SC_Linux 上的 tick-stock-panel 供数，**不消耗 tdxaidata 积分**。
 > 实测时间：2026-11-20
@@ -68,15 +68,14 @@ Windows（通达信已登录）                    SC_Linux
 - 单位：`volume=手`、`amount=元`、`change_pct/amplitude/turnover_rate` 为**小数**
 - `asset_type`：`stock / etf / index / board / bond / reit / other`；面板可直接用
   `GET /panel/realtime?asset_type=stock` 只取股票
+- 新增 `GET /panel/instruments?asset_type=stock,etf`：返回 symbol / name / asset_type /
+  exchange / float_shares，便于面板对齐 ETF 维表（当前 71 只 ETF 不在面板维表内）
 - `amount` 只对 `stock / etf` 当日累计；`index / board` 的 `amount` 由成分股成交额汇总
   （`amount_source=constituents`），没有成分映射时为 `null`，**绝不用 volume×price 回填**；
   全量快照默认 `index/board amount=null`（避免直接求和重复计入），显式
   `?asset_type=index,board` 或 `?symbols=指数代码` 才返回汇总值
 - 指数/板块的 `volume` 入站时由「股」折算为「手」，与 `daily` 一致
 - 同一指数的别名只保留规范代码：`999999.SH` 入库时归一为 `000001.SH`
-- 新增 `GET /panel/instruments?asset_type=stock,etf`：返回 symbol / name / asset_type /
-  exchange / float_shares，便于面板对齐 ETF 维表
-- 新增 `GET /panel/audit`：检查股票成交额比值（0.8~1.2）、指数成交额量级、别名唯一性
 - 全市场约 **5584 行（stock）**，面板建议单响应 ≤6000 行
 
 ### depth5
@@ -157,7 +156,7 @@ WantedBy=multi-user.target
 ```powershell
 set TDX_PYPLUGINS=d:\program\new_tdx64\PYPlugins\user
 set PANEL_TOKEN=<强密码>
-python agent\52_push_panel.py `
+python scripts\52_push_panel.py `
   --receiver http://<linux-ip>:18082 --market 5 --interval 6 `
   --depth-market 24 --depth-limit 500 `
   --minute-market 24 --minute-limit 500 --daily --daily-count 250
@@ -203,7 +202,7 @@ curl -H "X-Api-Key: $PANEL_TOKEN" http://127.0.0.1:18082/panel/health
 # {"ok":true,"panel_state":5584,"depth":500,"bars":...,"last_ts_ms":...}
 
 # 契约自检
-python tools/54_check_panel_contract.py --base http://127.0.0.1:18082 --token $PANEL_TOKEN
+python scripts/54_check_panel_contract.py --base http://127.0.0.1:18082 --token $PANEL_TOKEN
 ```
 
 面板侧排障：
@@ -225,11 +224,10 @@ python tools/54_check_panel_contract.py --base http://127.0.0.1:18082 --token $P
 ## 8. 产物
 
 ```
-agent/52_push_panel.py              Windows 采集代理
-gateway/53_panel_gateway.py           Linux 数据网关
-tools/54_check_panel_contract.py    契约自检
+scripts/52_push_panel.py              Windows 采集代理
+scripts/53_panel_gateway.py           Linux 数据网关
+scripts/54_check_panel_contract.py    契约自检
 deploy/tick-stock-panel/data_sources_tdx_local.yaml  面板数据源配置
 reports/panel_gw.log                  网关日志
 data/relay/panel.db                   网关落库
 ```
-

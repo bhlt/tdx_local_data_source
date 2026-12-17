@@ -3,7 +3,7 @@
   Configure the Windows collector agent to start at logon (per-user Startup folder, no admin required).
 
 .DESCRIPTION
-  1. Generates agent/52_push_panel.cmd (token, python path, restart loop, log redirect)
+  1. Generates scripts/52_push_panel.cmd (token, python path, restart loop, log redirect)
   2. Drops a launcher into the user's Startup folder
   3. Starts it once (skip with -NoStart)
 
@@ -28,10 +28,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$agent = Join-Path $RepoRoot "agent\52_push_panel.py"
+$agent = Join-Path $RepoRoot "scripts\52_push_panel.py"
 if (-not (Test-Path $agent)) { throw "agent script not found: $agent" }
 
-$cmdPath = Join-Path $RepoRoot "agent\52_push_panel.cmd"
+$cmdPath = Join-Path $RepoRoot "scripts\52_push_panel.cmd"
 if ((Test-Path $cmdPath) -and -not $Force) {
   throw "already exists: $cmdPath (use -Force to overwrite)"
 }
@@ -40,7 +40,7 @@ $reports = Join-Path $RepoRoot "reports"
 New-Item -ItemType Directory -Force -Path $reports | Out-Null
 $logPath = Join-Path $reports "panel_push.log"
 
-$runLine = '"{0}" "{1}" --receiver {2} --market 5 --include-markets 9,31 --interval 6 --depth-market 24 --depth-limit 500 --minute-market 24 --minute-limit 500 --daily-auto --daily-markets 5,31,9 --daily-codes 000001.SH,000002.SH,399107.SZ --daily-count 30 --seed-at 09:20 --minute-archive-at 08:30,15:45 --minute-archive-days 3 --minute-archive-out data/minute --minute-upload --minute-upload-days 3 --minute-upload-periods 1m,5m --live-minute-all >> "{3}" 2>&1' -f '%PY%', $agent, $Receiver, $logPath
+$runLine = '"{0}" "{1}" --receiver {2} --market 5 --include-markets 9,31 --interval 6 --depth-market 24 --depth-limit 500 --minute-market 24 --minute-limit 500 --daily-auto --daily-markets 5,31,9 --daily-codes 000001.SH,000002.SH,399107.SZ --daily-count 30 --seed-at 09:31 --minute-archive-at 08:30,15:45 --minute-archive-days 3 --minute-archive-out data/minute --minute-upload --minute-upload-days 3 --minute-upload-periods 1m,5m --live-minute-all >> "{3}" 2>&1' -f '%PY%', $agent, $Receiver, $logPath
 
 $lines = @(
   '@echo off',

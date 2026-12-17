@@ -26,8 +26,8 @@ fi
 
 echo "==> 安装目录: $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/data" "$INSTALL_DIR/logs"
-install -m 0644 "$REPO_ROOT/gateway/53_panel_gateway.py" "$INSTALL_DIR/bin/53_panel_gateway.py"
-install -m 0755 "$REPO_ROOT/tools/63_panel_instruments_sync.py" "$INSTALL_DIR/bin/63_panel_instruments_sync.py"
+install -m 0644 "$REPO_ROOT/scripts/53_panel_gateway.py" "$INSTALL_DIR/bin/53_panel_gateway.py"
+install -m 0755 "$REPO_ROOT/scripts/63_panel_instruments_sync.py" "$INSTALL_DIR/bin/63_panel_instruments_sync.py"
 install -m 0755 "$REPO_ROOT/deploy/tick-stock-panel/run_instruments_sync.sh" "$INSTALL_DIR/bin/run_instruments_sync.sh"
 
 umask 077
@@ -133,7 +133,7 @@ cat <<EOF
   PANEL_TOKEN: $TOKEN
 
 Windows 采集代理：
-  python agent/52_push_panel.py --receiver http://<本机IP>:$PORT --market 5 --include-markets 9,31
+  python scripts/52_push_panel.py --receiver http://<本机IP>:$PORT --market 5 --include-markets 9,31
   或使用 deploy/windows/install-startup.ps1 配置开机自启。
 
 面板数据源 URL（Docker 内需用 Docker 网关 IP）：

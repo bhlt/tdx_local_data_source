@@ -10,3 +10,9 @@ reports/
 venv/
 .DS_Store
 Thumbs.db
+
+# 本地工具/运行产物
+.codegraph/
+scripts/52_push_panel.cmd
+scripts/_test_min3.py
+temp_yaml_b64.txt

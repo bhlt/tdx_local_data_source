@@ -74,7 +74,11 @@ CREATE TABLE IF NOT EXISTS panel_state (
     trade_date TEXT,
     volume_unit TEXT,
     ts TEXT,
-    ts_ms INTEGER
+    ts_ms INTEGER,
+    -- 推送进程存活时间。行情时间戳 ts/ts_ms 只跟真实 tick 走，
+    -- 心跳不能覆盖它，否则周末/停牌时上一交易日的快照会被当成最新行情。
+    feed_ts TEXT,
+    feed_ts_ms INTEGER
 );
 CREATE TABLE IF NOT EXISTS depth_state (
     code TEXT PRIMARY KEY,
@@ -176,6 +180,22 @@ def _trade_date(ts) -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
+def _positive(value):
+    """把 0/负数/空值归一为 None。
+
+    盘前快照的 Open/Max/Min 常常是 0；0 不是合法价格。若把 0 当成真实值，
+    open 会永远停在 0，low 会被 min(0, last) 钉死，面板只能拿 close 兜底，
+    最终写出整根 O=L=C 的假日K。
+    """
+    if value is None or value == "":
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if f > 0 and f == f else None
+
+
 def _is_preopen(ts) -> bool:
     """09:25 之前的快照可能仍是上一交易日的累计量/额，种子要归零。"""
     hm = str(ts or "")[11:16]
@@ -188,7 +208,8 @@ def _is_preopen(ts) -> bool:
 def _ensure_columns(conn) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(panel_state)")}
     for name, decl in (("asset_type", "TEXT"), ("trade_date", "TEXT"),
-                       ("volume_unit", "TEXT")):
+                       ("volume_unit", "TEXT"), ("feed_ts", "TEXT"),
+                       ("feed_ts_ms", "INTEGER")):
         if name not in cols:
             conn.execute(f"ALTER TABLE panel_state ADD COLUMN {name} {decl}")
 
@@ -243,6 +264,14 @@ def migrate(conn) -> None:
     # 历史指数行不能再保留 volume×price 的假成交额
     conn.execute("UPDATE panel_state SET amount=NULL WHERE asset_type IN ('index','board')")
 
+    # 旧版本把盘前 0 值当成真实价格落库。0 不是合法价格，必须清成 NULL：
+    # 否则 open 永远停在 0、low 被 min(0, last) 钉死，面板会写出 O=L=C 的假日K。
+    # 清空后下一笔有效 seed/tick 会重建；当前无行情的标的宁可缺省，不要伪造。
+    for col in ("prev_close", "open", "high", "low", "last"):
+        conn.execute(
+            f"UPDATE panel_state SET {col}=NULL WHERE {col} IS NOT NULL AND {col} <= 0"
+        )
+
 
 def init_db(path: str) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -288,7 +317,12 @@ def upsert_seed(conn, rows):
             continue
         at = classify_asset(code, r.get("asset_type"))
         vol = normalize_volume(r.get("volume"), r, at)
-        last = r.get("last")
+        # 0/负数在盘前快照里表示“还没有值”，不能写入 panel_state。
+        last = _positive(r.get("last"))
+        prev_close = _positive(r.get("prev_close"))
+        op = _positive(r.get("open"))
+        hi = _positive(r.get("high"))
+        lo = _positive(r.get("low"))
         amount = r.get("amount")
         if at in ("index", "board"):
             amount = None
@@ -305,8 +339,8 @@ def upsert_seed(conn, rows):
                 "INSERT INTO panel_state(code,name,prev_close,open,high,low,last,volume,amount,"
                 "float_shares,asset_type,trade_date,volume_unit,ts,ts_ms) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (code, r.get("name"), r.get("prev_close"), r.get("open"), r.get("high"),
-                 r.get("low"), last, vol, amount, r.get("float_shares"), at, td, "lot",
+                (code, r.get("name"), prev_close, op, hi,
+                 lo, last, vol, amount, r.get("float_shares"), at, td, "lot",
                  r.get("ts"), r.get("ts_ms")))
             continue
 
@@ -318,7 +352,7 @@ def upsert_seed(conn, rows):
             "UPDATE panel_state SET name=COALESCE(?,name),prev_close=?,open=?,high=?,low=?,"
             "last=?,volume=?,amount=?,float_shares=COALESCE(?,float_shares),asset_type=?,"
             "trade_date=?,volume_unit='lot',ts=?,ts_ms=? WHERE code=?",
-            (r.get("name"), r.get("prev_close"), r.get("open"), r.get("high"), r.get("low"),
+            (r.get("name"), prev_close, op, hi, lo,
              last, vol, amount, r.get("float_shares"), at, td, r.get("ts"), r.get("ts_ms"), code))
 
 
@@ -335,7 +369,7 @@ def apply_tick(conn, rows):
             continue
         at = classify_asset(code, r.get("asset_type"))
         vol = normalize_volume(r.get("volume"), r, at)
-        last = r.get("last")
+        last = _positive(r.get("last"))
         ts, ts_ms = r.get("ts"), r.get("ts_ms")
         td = _trade_date(ts)
         cur = conn.execute(
@@ -344,16 +378,19 @@ def apply_tick(conn, rows):
         if cur is None:
             amount = 0.0 if at in ("stock", "etf") else None
             conn.execute(
-                "INSERT INTO panel_state(code,last,volume,amount,asset_type,trade_date,"
-                "volume_unit,ts,ts_ms) VALUES(?,?,?,?,?,?,'lot',?,?) "
-                "ON CONFLICT(code) DO UPDATE SET last=excluded.last,volume=excluded.volume,"
+                "INSERT INTO panel_state(code,open,high,low,last,volume,amount,asset_type,trade_date,"
+                "volume_unit,ts,ts_ms) VALUES(?,?,?,?,?,?,?,?,?,'lot',?,?) "
+                "ON CONFLICT(code) DO UPDATE SET open=excluded.open,high=excluded.high,"
+                "low=excluded.low,last=excluded.last,volume=excluded.volume,"
                 "amount=excluded.amount,asset_type=excluded.asset_type,"
                 "trade_date=excluded.trade_date,volume_unit='lot',ts=excluded.ts,ts_ms=excluded.ts_ms",
-                (code, last, vol, amount, at, td, ts, ts_ms))
+                (code, last, last, last, last, vol, amount, at, td, ts, ts_ms))
             changed += 1
             continue
 
         prev_close, op, hi, lo, old_last, old_vol, amount, old_td, _old_at = cur
+        # 旧库/旧 seed 可能留下 0：0 视为缺失，否则 open 永不更新、low 永远是 0。
+        op, hi, lo = _positive(op), _positive(hi), _positive(lo)
         if old_td and old_td != td:
             # 新交易日：重置日内高低与成交额，避免沿用昨日累计值
             op, hi, lo = last, last, last
@@ -364,7 +401,8 @@ def apply_tick(conn, rows):
             lo = last if lo is None else min(lo, last)
             if op is None:
                 op = last
-        prev_close = r.get("prev_close") if r.get("prev_close") is not None else prev_close
+        incoming_pc = _positive(r.get("prev_close"))
+        prev_close = incoming_pc if incoming_pc is not None else prev_close
 
         if at in ("stock", "etf"):
             if amount is None:
@@ -413,12 +451,17 @@ def replace_members(conn, rows, replace: bool = False):
 
 
 def apply_beat(conn, rows):
-    """心跳：本轮全市场快照已刷新，更新所有标的的行情时间。"""
+    """心跳：只记录推送进程存活时间，不能改写每个标的的行情时间戳。
+
+    面板用 timestamp/quote_ts 判断快照是否属于当日。旧实现把全市场 ts_ms
+    刷成 now，周末/停牌时上一交易日的旧快照也会带着“今天”的时间戳，
+    从而绕过 stale 过滤写出一整天的假 K。
+    """
     if not rows:
         return 0
     ts = rows[0].get("ts")
     ts_ms = rows[0].get("ts_ms")
-    cur = conn.execute("UPDATE panel_state SET ts=?, ts_ms=?", (ts, ts_ms))
+    cur = conn.execute("UPDATE panel_state SET feed_ts=?, feed_ts_ms=?", (ts, ts_ms))
     return cur.rowcount
 
 
@@ -542,9 +585,11 @@ def realtime_rows(conn, symbols=None, asset_types=None, include_nonstock_amount=
         out.append({
             "symbol": code, "name": st["name"], "asset_type": at,
             "last_price": last, "prev_close": pc,
-            "open": st["open"] or last,
-            "high": hi or last,
-            "low": lo or last,
+            # 不再用 last 兜底 0/NULL：那会把“还没有开盘价/最低价”伪装成
+            # O=L=close 的合法行情，直接绕过面板的停牌过滤并写出假日K。
+            "open": st["open"],
+            "high": hi,
+            "low": lo,
             "volume": vol, "amount": amt, "amount_source": amount_source,
             "change_pct": change_pct, "amplitude": amplitude,
             "turnover_rate": turnover,

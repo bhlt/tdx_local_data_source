@@ -127,6 +127,12 @@ def to_float(v, default=None):
         return default
 
 
+def to_positive(v, default=None):
+    """0/负数表示“还没有值”（盘前快照常见），不能当成真实价格发出去。"""
+    f = to_float(v, default)
+    return f if f is not None and f > 0 else default
+
+
 def snap_row(code: str, asset_type: str | None = None) -> dict | None:
     try:
         with TQ_LOCK:
@@ -135,7 +141,7 @@ def snap_row(code: str, asset_type: str | None = None) -> dict | None:
         return None
     if not s or not s.get("Now"):
         return None
-    now = to_float(s.get("Now"))
+    now = to_positive(s.get("Now"))
     if now is None:
         return None
     at = classify_asset(code, asset_type)
@@ -148,10 +154,12 @@ def snap_row(code: str, asset_type: str | None = None) -> dict | None:
         "asset_type": at,
         "volume_unit": volume_unit_of(at),
         "last": now,
-        "prev_close": to_float(s.get("LastClose")),
-        "open": to_float(s.get("Open")),
-        "high": to_float(s.get("Max")),
-        "low": to_float(s.get("Min")),
+        # 盘前 Open/Max/Min 为 0；发 0 会让网关把 open/low 永远卡在 0，
+        # 面板只能拿 close 兜底，最终写出整根 O=L=C 的假日K。
+        "prev_close": to_positive(s.get("LastClose")),
+        "open": to_positive(s.get("Open")),
+        "high": to_positive(s.get("Max")),
+        "low": to_positive(s.get("Min")),
         "volume": to_float(s.get("Volume")),
         "amount": amount,
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -377,13 +385,14 @@ def seed_all(args, codes: list[str], asset_map: dict[str, str]) -> None:
             pv = {}
         for code in missing:
             v = pv.get(code) or {}
-            pc = to_float(v.get("LastClose"), 0.0) or 0.0
-            last_px = to_float(v.get("Now"), pc) or pc
+            pc = to_positive(v.get("LastClose"))
+            last_px = to_positive(v.get("Now"), pc) or pc
             at = classify_asset(code, asset_map.get(code))
             snapshots.append({
                 "code": canonical_code(code), "asset_type": at,
                 "volume_unit": volume_unit_of(at),
                 "last": last_px, "prev_close": pc,
+                # 0 不是合法价格；用 None 让网关下一笔 tick 重新建立 open/high/low
                 "open": last_px, "high": last_px, "low": last_px,
                 "volume": to_float(v.get("Volume"), 0.0) or 0.0,
                 "amount": None,
@@ -475,7 +484,7 @@ def main() -> int:
     ap.add_argument("--minute-limit", type=int, default=500)
     ap.add_argument("--live-minute-all", action="store_true",
                     help="当日 1m 快照合成覆盖全部实时池（默认只覆盖 --minute-limit 只）")
-    ap.add_argument("--seed-at", default="09:20",
+    ap.add_argument("--seed-at", default="09:31",
                     help="每天重新 seed 全市场快照的时间 HH:MM（刷新 prev_close/open/high/low），留空关闭")
     ap.add_argument("--no-seed", action="store_true")
     ap.add_argument("--no-members", action="store_true",
