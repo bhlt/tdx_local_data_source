@@ -63,7 +63,11 @@ def main() -> int:
 
     dp = get(args.base, args.token, f"/panel/depth5?symbols={args.symbol}")
     data = dp.get("data", {})
-    for sym, d in list(data.items())[:3]:
+    if isinstance(data, list):
+        items = [(d.get("symbol"), d) for d in data if isinstance(d, dict)]
+    else:
+        items = list(data.items())
+    for sym, d in items[:3]:
         good = (len(d.get("asks", [])) == 5 and len(d.get("bids", [])) == 5
                 and len(d.get("ask_volumes", [])) == 5 and len(d.get("bid_volumes", [])) == 5)
         print(f"[depth5] {sym} levels={len(d.get('asks', []))} vols={len(d.get('ask_volumes', []))} ok={good}")

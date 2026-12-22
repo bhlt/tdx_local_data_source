@@ -275,6 +275,51 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(board[1], "lot")
         conn.close()
 
+    def test_depth_rejects_echoed_bid_ask_and_preserves_last_good(self):
+        good = {
+            "code": "002317.SZ",
+            "asks": [[0.0, 0.0]] * 5,
+            "bids": [[22.26, 546.0]] + [[0.0, 0.0]] * 4,
+            "ask_volumes": [0.0] * 5,
+            "bid_volumes": [546.0, 0.0, 0.0, 0.0, 0.0],
+            "ts_ms": 1000,
+        }
+        self.assertEqual(gw.upsert_depth(self.conn, [good]), 1)
+        self.conn.commit()
+
+        # 盘后坏快照：卖档整段复制买档，必须拒绝且不能覆盖上一份正常盘口
+        echoed = dict(
+            good,
+            asks=[[22.26, 546.0]] + [[0.0, 0.0]] * 4,
+            ask_volumes=[546.0, 0.0, 0.0, 0.0, 0.0],
+            ts_ms=2000,
+        )
+        self.assertEqual(gw.upsert_depth(self.conn, [echoed]), 0)
+        rows = gw.depth_rows(self.conn, ["002317.SZ"])
+        self.assertEqual(rows[0]["asks"][0], [0.0, 0.0])
+        self.assertEqual(rows[0]["bids"][0], [22.26, 546.0])
+        self.assertEqual(rows[0]["timestamp"], 1000)
+
+        # 盘中正常快照恢复后仍可覆盖
+        fresh = dict(
+            good,
+            asks=[[22.27, 12.0]] + [[0.0, 0.0]] * 4,
+            ask_volumes=[12.0, 0.0, 0.0, 0.0, 0.0],
+            ts_ms=3000,
+        )
+        self.assertEqual(gw.upsert_depth(self.conn, [fresh]), 1)
+        rows = gw.depth_rows(self.conn, ["002317.SZ"])
+        self.assertEqual(rows[0]["asks"][0], [22.27, 12.0])
+        self.assertEqual(rows[0]["timestamp"], 3000)
+
+        # 停牌/无报价两侧全 0 是合法快照，不应误判为坏数据
+        zero = {
+            "code": "600000.SH", "asks": [[0.0, 0.0]] * 5,
+            "bids": [[0.0, 0.0]] * 5, "ask_volumes": [0.0] * 5,
+            "bid_volumes": [0.0] * 5, "ts_ms": 4000,
+        }
+        self.assertEqual(gw.upsert_depth(self.conn, [zero]), 1)
+
     def test_audit(self):
         self.seed()
         result = gw.audit(self.conn)

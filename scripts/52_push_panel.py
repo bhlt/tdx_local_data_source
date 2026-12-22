@@ -186,11 +186,17 @@ def depth_row(code: str) -> dict | None:
             out.append([pf, vf])
         return out
 
+    asks = pair(s.get("Sellp"), s.get("Sellv"))
+    bids = pair(s.get("Buyp"), s.get("Buyv"))
+    # 通达信本地快照在盘后（尤其深市主板）会把买档整段复制到卖档，
+    # 导致真封板涨停的 ask1 变成非 0。坏快照直接跳过，保留网关上一份正常盘口。
+    if asks and asks == bids and any(p > 0 or v > 0 for p, v in asks):
+        return None
     return {"code": code,
-            "bids": pair(s.get("Buyp"), s.get("Buyv")),
-            "asks": pair(s.get("Sellp"), s.get("Sellv")),
-            "bid_volumes": [v for _, v in pair(s.get("Buyp"), s.get("Buyv"))],
-            "ask_volumes": [v for _, v in pair(s.get("Sellp"), s.get("Sellv"))],
+            "bids": bids,
+            "asks": asks,
+            "bid_volumes": [v for _, v in bids],
+            "ask_volumes": [v for _, v in asks],
             "ts_ms": int(time.time() * 1000)}
 
 

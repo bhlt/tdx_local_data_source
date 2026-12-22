@@ -97,8 +97,6 @@ CREATE TABLE IF NOT EXISTS index_members (
     PRIMARY KEY (index_code, member_code)
 );
 CREATE INDEX IF NOT EXISTS idx_bars_lookup ON bars(period, time);
--- 分钟批量回补后单日 1m 可达百万行，按代码+时间查询需要独立索引
-CREATE INDEX IF NOT EXISTS idx_bars_code ON bars(code, period, time);
 """
 
 
@@ -217,6 +215,9 @@ def _ensure_columns(conn) -> None:
 def migrate(conn) -> None:
     """兼容旧库：补列、合并别名、回填资产类型、把旧指数 volume 从股折成手。"""
     _ensure_columns(conn)
+    # 旧版额外建了与主键 (code,period,time) 完全重复的索引，白占 ~1.75GB；
+    # 现已改为主键按代码查询，索引不再需要。
+    conn.execute("DROP INDEX IF EXISTS idx_bars_code")
 
     for alias, canonical in ALIASES.items():
         row = conn.execute(
@@ -421,15 +422,52 @@ def apply_tick(conn, rows):
     return changed
 
 
+def _depth_levels(value):
+    """把 [[价, 量], ...] 归一成可比较的 (float, float) 列表。"""
+    levels = []
+    for item in value or []:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        try:
+            levels.append((float(item[0]), float(item[1])))
+        except (TypeError, ValueError):
+            continue
+    return levels
+
+
+def _is_corrupt_depth(row):
+    """识别「卖档被买档整段复制」的坏快照。
+
+    合法五档可以一侧全 0（涨停无卖单 / 跌停无买单），也可以两侧全 0
+    （停牌/无报价），但两侧非空且每一档价格与数量完全相同是不可能的。
+    实测通达信本地快照在 15:00 收盘后会把深市主板的 Buyp/Buyv 整段复制进
+    Sellp/Sellv（沪市主板也偶发同一时段的坏快照），若不拦截会把真封板涨停
+    的 ask1 变成非 0，面板误判为炸板。拦截后保留该标的上一份正常盘口。
+    """
+    asks = _depth_levels(row.get("asks"))
+    bids = _depth_levels(row.get("bids"))
+    if not asks or not bids or asks != bids:
+        return False
+    return any(price > 0 or vol > 0 for price, vol in asks)
+
+
 def upsert_depth(conn, rows):
+    clean = []
+    for r in rows:
+        if _is_corrupt_depth(r):
+            continue
+        clean.append((
+            canonical_code(r["code"]), json.dumps(r.get("asks", [])),
+            json.dumps(r.get("bids", [])), json.dumps(r.get("ask_volumes", [])),
+            json.dumps(r.get("bid_volumes", [])), r.get("ts_ms")))
+    if not clean:
+        return 0
     conn.executemany(
         "INSERT INTO depth_state(code,asks,bids,ask_vols,bid_vols,ts_ms) VALUES(?,?,?,?,?,?) "
         "ON CONFLICT(code) DO UPDATE SET asks=excluded.asks,bids=excluded.bids,"
         "ask_vols=excluded.ask_vols,bid_vols=excluded.bid_vols,ts_ms=excluded.ts_ms",
-        [(canonical_code(r["code"]), json.dumps(r.get("asks", [])),
-          json.dumps(r.get("bids", [])), json.dumps(r.get("ask_volumes", [])),
-          json.dumps(r.get("bid_volumes", [])), r.get("ts_ms")) for r in rows])
-    return len(rows)
+        clean)
+    return len(clean)
 
 
 def replace_members(conn, rows, replace: bool = False):
@@ -598,6 +636,79 @@ def realtime_rows(conn, symbols=None, asset_types=None, include_nonstock_amount=
     return out
 
 
+def bar_rows(conn, period, symbols=None, start="", end=""):
+    """查询分钟/日线，兼容 rowid 表与 WITHOUT ROWID 的 bars 表。
+
+    指定 symbols 时按代码逐只走主键 (code,period,time) 查询，避免
+    (period,time) 索引先扫全天再筛代码；结果仍按时间排序返回。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    now_ms = int(time.time() * 1000)
+    time_sql = ""
+    time_args = []
+    if start:
+        time_sql += " AND time >= ?"
+        time_args.append(start[:10] if period == "1d" else start[:19])
+    if end:
+        time_sql += " AND time <= ?"
+        time_args.append(end[:10] if period == "1d" else end[:19])
+
+    rows = []
+
+    def add_row(rec):
+        c, t, o, h, l, cl, v, a = rec
+        row = {"symbol": c, "datetime" if period == "1m" else "date": t,
+               "open": o, "high": h, "low": l, "close": cl,
+               "volume": v, "amount": a}
+        if period == "1m":
+            row["freq"] = "1m"
+        elif t == today:
+            # 当日日线带上快照时间，面板据此写入 quote_ts；
+            # 历史日线不带，避免被误判为盘中快照。
+            row["timestamp"] = now_ms
+        rows.append(row)
+
+    codes = list(dict.fromkeys(canonical_code(s) for s in (symbols or []) if s))
+    cols = "code,time,open,high,low,close,volume,amount"
+    if codes:
+        sql = (f"SELECT {cols} FROM bars WHERE code=? AND period=?"
+               f"{time_sql} ORDER BY time")
+        for code in codes:
+            for rec in conn.execute(sql, [code, period, *time_args]):
+                add_row(rec)
+        rows.sort(key=lambda r: (r.get("datetime") or r.get("date"), r["symbol"]))
+    else:
+        sql = f"SELECT {cols} FROM bars WHERE period=?{time_sql} ORDER BY time"
+        for rec in conn.execute(sql, [period, *time_args]):
+            add_row(rec)
+    return rows
+
+
+def depth_rows(conn, symbols=None):
+    """五档导出为行列表（与 realtime/minute/daily 的 data 契约一致）。
+
+    TSP 的 depth_service 行提取器按 response_path 取 list[dict] 再做 field_map，
+    因此每行必须带 symbol；不能返回 {symbol: {...}} 的 dict 形。
+    """
+    sql = "SELECT code,asks,bids,ask_vols,bid_vols,ts_ms FROM depth_state"
+    args = []
+    if symbols:
+        codes = [canonical_code(s) for s in symbols if s]
+        sql += " WHERE code IN (%s)" % ",".join("?" * len(codes))
+        args = codes
+    rows = []
+    for code, a, b, av, bv, ts in conn.execute(sql, args):
+        rows.append({
+            "symbol": code,
+            "asks": json.loads(a) if a else [],
+            "bids": json.loads(b) if b else [],
+            "ask_volumes": json.loads(av) if av else [],
+            "bid_volumes": json.loads(bv) if bv else [],
+            "timestamp": int(ts) if ts else None,
+        })
+    return rows
+
+
 def instrument_rows(conn, symbols=None, asset_types=None):
     """导出维表（symbol / name / asset_type / exchange / 股本），供面板对齐 instruments。"""
     wanted_symbols = {canonical_code(s) for s in (symbols or []) if s}
@@ -737,51 +848,13 @@ class Handler(BaseHTTPRequestHandler):
                 rows = instrument_rows(conn, symbols, types)
                 return self._send({"ok": True, "count": len(rows), "data": rows})
             if u.path in ("/panel/depth5", "/depth5"):
-                sql = "SELECT code,asks,bids,ask_vols,bid_vols,ts_ms FROM depth_state"
-                args = []
-                if symbols:
-                    sql += " WHERE code IN (%s)" % ",".join("?" * len(symbols))
-                    args = [canonical_code(s) for s in symbols]
-                data = {}
-                for code, a, b, av, bv, ts in conn.execute(sql, args):
-                    data[code] = {"asks": json.loads(a), "bids": json.loads(b),
-                                  "ask_volumes": json.loads(av), "bid_volumes": json.loads(bv),
-                                  "timestamp": int(ts) if ts else None}
-                return self._send({"ok": True, "count": len(data), "data": data})
+                rows = depth_rows(conn, symbols)
+                return self._send({"ok": True, "count": len(rows), "data": rows})
             if u.path in ("/panel/minute", "/panel/daily", "/minute", "/daily"):
                 period = "1m" if "minute" in u.path else "1d"
                 start = qs.get("start_time", [""])[0].replace("T", " ")
                 end = qs.get("end_time", [""])[0].replace("T", " ")
-                # 指定了代码时强制走 code 索引：单日 1m 上百万行，
-                # 默认计划会先按 (period,time) 扫全天再筛代码，慢 30 倍。
-                table = "bars INDEXED BY idx_bars_code" if symbols else "bars"
-                sql = (f"SELECT code,time,open,high,low,close,volume,amount FROM {table} "
-                       "WHERE period=?")
-                args = [period]
-                if symbols:
-                    sql += " AND code IN (%s)" % ",".join("?" * len(symbols))
-                    args += [canonical_code(s) for s in symbols]
-                if start:
-                    sql += " AND time >= ?"
-                    args.append(start[:10] if period == "1d" else start[:19])
-                if end:
-                    sql += " AND time <= ?"
-                    args.append(end[:10] if period == "1d" else end[:19])
-                sql += " ORDER BY time"
-                today = datetime.now().strftime("%Y-%m-%d")
-                now_ms = int(time.time() * 1000)
-                rows = []
-                for c, t, o, h, l, cl, v, a in conn.execute(sql, args):
-                    row = {"symbol": c, "datetime" if period == "1m" else "date": t,
-                           "open": o, "high": h, "low": l, "close": cl,
-                           "volume": v, "amount": a}
-                    if period == "1m":
-                        row["freq"] = "1m"
-                    elif t == today:
-                        # 当日日线带上快照时间，面板据此写入 quote_ts；
-                        # 历史日线不带，避免被误判为盘中快照。
-                        row["timestamp"] = now_ms
-                    rows.append(row)
+                rows = bar_rows(conn, period, symbols, start, end)
                 return self._send({"ok": True, "count": len(rows), "data": {"rows": rows}})
             if u.path in ("/panel/health", "/health"):
                 st = conn.execute("SELECT COUNT(*) FROM panel_state").fetchone()[0]
